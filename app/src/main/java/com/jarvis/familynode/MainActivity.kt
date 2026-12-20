@@ -12,7 +12,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
-import android.text.InputType
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
@@ -30,8 +29,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var idInput: EditText
     private lateinit var nameInput: EditText
     private lateinit var pairCodeInput: EditText
-    private lateinit var relayUrlInput: EditText
-    private lateinit var relayTokenInput: EditText
     private lateinit var flashSwitch: Switch
     private lateinit var statusLabel: TextView
 
@@ -55,7 +52,7 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#38BDF8"))
         })
         content.addView(TextView(this).apply {
-            text = "Agar HP ini tetap bisa dibunyikan lewat Wi-Fi rumah, atau lewat internet (data seluler / Wi-Fi lain) jika URL Relay HTTPS diisi. Tidak mengakses mikrofon, lokasi GPS, kontak, atau layar."
+            text = "Agar HP ini tetap bisa dibunyikan lewat Wi-Fi rumah saat terselip. Tidak mengakses mikrofon, lokasi GPS, kontak, atau layar."
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
             setPadding(0, dp(6), 0, dp(16))
@@ -72,10 +69,6 @@ class MainActivity : AppCompatActivity() {
         idInput = buildInput("ID Unik (contoh: hp_adek)")
         nameInput = buildInput("Nama Tampilan (contoh: HP adek)")
         pairCodeInput = buildInput("Kode Pairing Keluarga (min. 4 karakter)")
-        relayUrlInput = buildInput("URL Relay HTTPS (opsional, contoh: https://domain-relay)")
-        relayUrlInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        relayTokenInput = buildInput("Token Auth Relay (opsional, samakan dengan server)")
-        relayTokenInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
 
         flashSwitch = Switch(this).apply {
             text = "Kedipkan senter saat alarm berbunyi"
@@ -87,19 +80,13 @@ class MainActivity : AppCompatActivity() {
         idInput.setText(FinderNodePrefs.getDeviceId(this))
         nameInput.setText(FinderNodePrefs.getDeviceName(this))
         pairCodeInput.setText(FinderNodePrefs.getPairCode(this))
-        relayUrlInput.setText(FinderNodePrefs.getRelayUrl(this))
-        relayTokenInput.setText(FinderNodePrefs.getRelayToken(this))
 
         content.addView(label("Device ID"))
         content.addView(idInput, marginBottom(10))
         content.addView(label("Nama Perangkat"))
         content.addView(nameInput, marginBottom(10))
         content.addView(label("Kode Pairing Keluarga"))
-        content.addView(pairCodeInput, marginBottom(10))
-        content.addView(label("URL Relay HTTPS (opsional, untuk saat Wi-Fi mati)"))
-        content.addView(relayUrlInput, marginBottom(10))
-        content.addView(label("Token Auth Relay (opsional)"))
-        content.addView(relayTokenInput, marginBottom(12))
+        content.addView(pairCodeInput, marginBottom(12))
         content.addView(flashSwitch, marginBottom(16))
 
         val activateBtn = buildButton("Simpan & Aktifkan Layanan", "#0284C7")
@@ -107,14 +94,8 @@ class MainActivity : AppCompatActivity() {
             val id = FinderNodePrefs.normalizeId(idInput.text.toString())
             val name = nameInput.text.toString().trim()
             val code = pairCodeInput.text.toString().trim()
-            val relayUrl = FinderNodePrefs.normalizeRelayUrl(relayUrlInput.text.toString())
-            val relayToken = relayTokenInput.text.toString().trim()
             if (id.isEmpty() || name.isEmpty() || code.length < 4) {
                 toast("Isi ID, Nama, dan Kode Pairing minimal 4 karakter")
-                return@setOnClickListener
-            }
-            if (relayUrl.isNotEmpty() && !FinderNodePrefs.isValidRelayUrl(relayUrl)) {
-                toast("URL Relay harus valid dan diawali https://")
                 return@setOnClickListener
             }
             FinderNodePrefs.saveConfig(
@@ -123,12 +104,9 @@ class MainActivity : AppCompatActivity() {
                 deviceName = name,
                 pairCode = code,
                 useFlash = flashSwitch.isChecked,
-                enabled = true,
-                relayUrl = relayUrl,
-                relayToken = relayToken
+                enabled = true
             )
             idInput.setText(id)
-            relayUrlInput.setText(relayUrl)
             ensureNotificationPermission()
             FinderNodeService.startService(this)
             updateStatusText(true)
@@ -144,9 +122,7 @@ class MainActivity : AppCompatActivity() {
                 deviceName = nameInput.text.toString().ifBlank { "HP Keluarga" },
                 pairCode = pairCodeInput.text.toString(),
                 useFlash = flashSwitch.isChecked,
-                enabled = FinderNodePrefs.isEnabled(this),
-                relayUrl = relayUrlInput.text.toString(),
-                relayToken = relayTokenInput.text.toString()
+                enabled = FinderNodePrefs.isEnabled(this)
             )
             ensureNotificationPermission()
             FinderNodeService.testAlarm(this)
@@ -157,14 +133,7 @@ class MainActivity : AppCompatActivity() {
         batteryBtn.setOnClickListener {
             requestIgnoreBatteryOptimization()
         }
-        content.addView(batteryBtn, marginBottom(6))
-
-        content.addView(TextView(this).apply {
-            text = "Tips mode data seluler: pastikan Penghemat Data tidak memblokir data latar belakang aplikasi ini."
-            textSize = 11f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, 0, 0, dp(12))
-        })
+        content.addView(batteryBtn, marginBottom(12))
 
         val stopBtn = buildButton("Matikan Layanan", "#DC2626")
         stopBtn.setOnClickListener {
@@ -185,12 +154,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateStatusText(active: Boolean) {
         if (active) {
-            val hasRelay = FinderNodePrefs.isValidRelayUrl(FinderNodePrefs.getRelayUrl(this))
-            statusLabel.text = if (hasRelay) {
-                "Status: AKTIF • Wi-Fi rumah + Internet Relay"
-            } else {
-                "Status: AKTIF • Siaga di Wi-Fi rumah"
-            }
+            statusLabel.text = "Status: AKTIF • Siaga di Wi-Fi rumah"
             statusLabel.setTextColor(Color.parseColor("#4ADE80"))
         } else {
             statusLabel.text = "Status: NONAKTIF"
