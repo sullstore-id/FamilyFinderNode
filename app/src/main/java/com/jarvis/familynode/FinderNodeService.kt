@@ -26,13 +26,9 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.net.DatagramPacket
 import java.net.DatagramSocket
-import java.net.HttpURLConnection
 import java.net.InetSocketAddress
-import java.net.URL
 import java.util.ArrayDeque
 import java.util.Locale
 import kotlin.math.abs
@@ -43,13 +39,10 @@ class FinderNodeService : Service() {
     private val torchHandler = Handler(Looper.getMainLooper())
 
     @Volatile private var isListening = false
-    @Volatile private var isRelayPolling = false
     @Volatile private var isRinging = false
 
     private var socket: DatagramSocket? = null
     private var listenThread: Thread? = null
-    private var relayThread: Thread? = null
-    @Volatile private var activeRelayConn: HttpURLConnection? = null
 
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
@@ -84,11 +77,6 @@ class FinderNodeService : Service() {
         private const val AUTO_STOP_MS = 90_000L
         private const val MAX_RECENT_NONCES = 64
         private const val MAX_CMD_AGE_SEC = 90L
-
-        private const val RELAY_POLL_INTERVAL_MS = 4000L
-        private const val RELAY_FAST_POLL_MS = 500L
-        private const val HTTP_CONNECT_TIMEOUT_MS = 5000
-        private const val HTTP_READ_TIMEOUT_MS = 6000
 
         const val ACTION_START = "com.jarvis.familynode.ACTION_START"
         const val ACTION_STOP_ALARM = "com.jarvis.familynode.ACTION_STOP_ALARM"
@@ -136,7 +124,6 @@ class FinderNodeService : Service() {
         startAsForeground()
         acquireMulticastLock()
         startUdpListener()
-        startRelayPoller()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -165,7 +152,6 @@ class FinderNodeService : Service() {
                 }
                 startAsForeground()
                 if (!isListening) startUdpListener()
-                if (!isRelayPolling) startRelayPoller()
             }
         }
         return START_STICKY
@@ -207,14 +193,9 @@ class FinderNodeService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
         val name = FinderNodePrefs.getDeviceName(this).ifEmpty { "HP Keluarga" }
-        val modeText = if (FinderNodePrefs.isValidRelayUrl(FinderNodePrefs.getRelayUrl(this))) {
-            "Siaga Wi-Fi & internet (tanpa mic atau GPS)."
-        } else {
-            "Siaga alarm Wi-Fi rumah (tanpa mic atau GPS)."
-        }
         val notif = NotificationCompat.Builder(this, CHANNEL_SERVICE_ID)
             .setContentTitle("Family Finder Aktif • $name")
-            .setContentText(modeText)
+            .setContentText("Siaga alarm Wi-Fi rumah (tanpa mic atau GPS).")
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentIntent(openAppPi)
             .addAction(0, "Matikan", disablePi)
@@ -252,7 +233,7 @@ class FinderNodeService : Service() {
         multicastLock = null
     }
 
-    // ==================== JALUR 1: UDP LOKAL ====================
+    // ==================== UDP WI-FI RUMAH ====================
 
     private fun startUdpListener() {
         if (isListening) return
@@ -274,14 +255,10 @@ class FinderNodeService : Service() {
                     val myName = FinderNodePrefs.getDeviceName(this).ifEmpty { myId }
                     handleVerifiedPayload(
                         jsonStr = jsonStr,
-                        source = "UDP",
                         pairCode = pairCode,
                         myId = myId,
                         myName = myName,
-                        udpPacket = pkt,
-                        relayUrl = "",
-                        relayChannelId = "",
-                        relayAuthToken = ""
+                        udpPacket = pkt
                     )
                 }
             } catch (e: Exception) {
@@ -298,149 +275,14 @@ class FinderNodeService : Service() {
         }
     }
 
-    // ==================== JALUR 2: HTTPS RELAY POLLING ====================
-
-    private fun startRelayPoller() {
-        if (isRelayPolling) return
-        isRelayPolling = true
-        relayThread = Thread {
-            var backoffMs = 5000L
-            while (isRelayPolling) {
-                val enabled = FinderNodePrefs.isEnabled(this)
-                val pairCode = FinderNodePrefs.getPairCode(this)
-                val relayUrl = FinderNodePrefs.getRelayUrl(this)
-                if (!enabled || pairCode.length < 4 || !FinderNodePrefs.isValidRelayUrl(relayUrl)) {
-                    sleepQuietly(3000L)
-                    continue
-                }
-
-                val myId = FinderNodePrefs.getDeviceId(this)
-                val myName = FinderNodePrefs.getDeviceName(this).ifEmpty { myId }
-                val authToken = FinderNodePrefs.getRelayToken(this)
-                val channelId = FinderNodePrefs.makeChannelId(pairCode, myId)
-
-                val gotCommand = try {
-                    val cmdJson = httpGetRelay("$relayUrl/api/cmd/$channelId", authToken)
-                    backoffMs = 5000L
-                    if (cmdJson != null) {
-                        handleVerifiedPayload(
-                            jsonStr = cmdJson,
-                            source = "RELAY",
-                            pairCode = pairCode,
-                            myId = myId,
-                            myName = myName,
-                            udpPacket = null,
-                            relayUrl = relayUrl,
-                            relayChannelId = channelId,
-                            relayAuthToken = authToken
-                        )
-                        true
-                    } else {
-                        false
-                    }
-                } catch (e: Exception) {
-                    if (isRelayPolling) {
-                        Log.w(TAG, "Relay poll gagal (${e.javaClass.simpleName}): ${e.message}")
-                    }
-                    sleepQuietly(backoffMs)
-                    backoffMs = (backoffMs * 2).coerceAtMost(30_000L)
-                    continue
-                }
-
-                sleepQuietly(if (gotCommand) RELAY_FAST_POLL_MS else RELAY_POLL_INTERVAL_MS)
-            }
-            isRelayPolling = false
-        }.apply {
-            name = "FamilyFinderRelayPoller"
-            isDaemon = true
-            start()
-        }
-    }
-
-    private fun stopRelayPoller() {
-        isRelayPolling = false
-        val conn = activeRelayConn
-        activeRelayConn = null
-        if (conn != null) {
-            Thread {
-                try { conn.disconnect() } catch (_: Exception) {}
-            }.start()
-        }
-        try { relayThread?.interrupt() } catch (_: Exception) {}
-        relayThread = null
-    }
-
-    private fun sleepQuietly(ms: Long) {
-        try {
-            Thread.sleep(ms)
-        } catch (_: InterruptedException) {
-        }
-    }
-
-    private fun httpGetRelay(urlStr: String, authToken: String): String? {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection)
-        activeRelayConn = conn
-        return try {
-            conn.requestMethod = "GET"
-            conn.connectTimeout = HTTP_CONNECT_TIMEOUT_MS
-            conn.readTimeout = HTTP_READ_TIMEOUT_MS
-            if (authToken.isNotBlank()) {
-                conn.setRequestProperty("Authorization", "Bearer $authToken")
-            }
-            when (conn.responseCode) {
-                HttpURLConnection.HTTP_OK -> {
-                    BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { it.readText() }
-                }
-                else -> {
-                    try { conn.errorStream?.close() } catch (_: Exception) {}
-                    null
-                }
-            }
-        } finally {
-            if (activeRelayConn === conn) activeRelayConn = null
-            conn.disconnect()
-        }
-    }
-
-    private fun httpPostRelay(urlStr: String, body: String, authToken: String) {
-        val bytes = body.toByteArray(Charsets.UTF_8)
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection)
-        try {
-            conn.requestMethod = "POST"
-            conn.connectTimeout = HTTP_CONNECT_TIMEOUT_MS
-            conn.readTimeout = HTTP_READ_TIMEOUT_MS
-            conn.doOutput = true
-            conn.setFixedLengthStreamingMode(bytes.size)
-            conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-            if (authToken.isNotBlank()) {
-                conn.setRequestProperty("Authorization", "Bearer $authToken")
-            }
-            conn.outputStream.use { os ->
-                os.write(bytes)
-                os.flush()
-            }
-            val code = conn.responseCode
-            try {
-                (if (code in 200..299) conn.inputStream else conn.errorStream)?.close()
-            } catch (_: Exception) {
-            }
-        } finally {
-            conn.disconnect()
-        }
-    }
-
     // ==================== VERIFIKASI & EKSEKUSI PERINTAH ====================
 
     private fun handleVerifiedPayload(
         jsonStr: String,
-        source: String,
         pairCode: String,
         myId: String,
         myName: String,
-        udpPacket: DatagramPacket?,
-        relayUrl: String,
-        relayChannelId: String,
-        relayAuthToken: String
+        udpPacket: DatagramPacket
     ) {
         if (!FinderNodePrefs.isEnabled(this) || pairCode.length < 4) return
 
@@ -463,20 +305,16 @@ class FinderNodeService : Service() {
         // Abaikan perintah yang sudah kedaluwarsa (> 90 detik)
         val nowSec = System.currentTimeMillis() / 1000L
         if (abs(nowSec - ts) > MAX_CMD_AGE_SEC) {
-            Log.w(TAG, "Perintah $source kedaluwarsa (${nowSec - ts}s), diabaikan.")
+            Log.w(TAG, "Perintah UDP kedaluwarsa (${nowSec - ts}s), diabaikan.")
             return
         }
 
         val normalizedTarget = if (rawTarget == "*") "*" else FinderNodePrefs.normalizeId(rawTarget)
-        if (source == "RELAY") {
-            if (normalizedTarget != myId) return
-        } else {
-            if (normalizedTarget != "*" && normalizedTarget != myId) return
-        }
+        if (normalizedTarget != "*" && normalizedTarget != myId) return
 
         val expectedToken = FinderNodePrefs.makeToken(pairCode, action, normalizedTarget, nonce, ts)
         if (!FinderNodePrefs.constantTimeEquals(token, expectedToken)) {
-            Log.w(TAG, "Token $source tidak cocok untuk aksi $action")
+            Log.w(TAG, "Token UDP tidak cocok untuk aksi $action")
             return
         }
 
@@ -491,19 +329,11 @@ class FinderNodeService : Service() {
             put("token", FinderNodePrefs.makeToken(pairCode, "ACK", myId, nonce, ackTs))
         }.toString()
 
-        if (source == "UDP" && udpPacket != null) {
-            try {
-                val bytes = ackJson.toByteArray(Charsets.UTF_8)
-                socket?.send(DatagramPacket(bytes, bytes.size, udpPacket.address, udpPacket.port))
-            } catch (e: Exception) {
-                Log.w(TAG, "Gagal mengirim ACK UDP: ${e.message}")
-            }
-        } else if (source == "RELAY" && relayUrl.isNotBlank() && relayChannelId.isNotBlank()) {
-            try {
-                httpPostRelay("$relayUrl/api/ack/$relayChannelId", ackJson, relayAuthToken)
-            } catch (e: Exception) {
-                Log.w(TAG, "Gagal mengirim ACK relay: ${e.message}")
-            }
+        try {
+            val bytes = ackJson.toByteArray(Charsets.UTF_8)
+            socket?.send(DatagramPacket(bytes, bytes.size, udpPacket.address, udpPacket.port))
+        } catch (e: Exception) {
+            Log.w(TAG, "Gagal mengirim ACK UDP: ${e.message}")
         }
 
         val isDuplicate = markNonceSeen("$action|$nonce")
@@ -712,7 +542,6 @@ class FinderNodeService : Service() {
 
     private fun shutdownService() {
         isListening = false
-        stopRelayPoller()
         try { socket?.close() } catch (_: Exception) {}
         socket = null
         releaseMulticastLock()
@@ -724,7 +553,6 @@ class FinderNodeService : Service() {
         isServiceRunning = false
         stopRinging()
         isListening = false
-        stopRelayPoller()
         try { socket?.close() } catch (_: Exception) {}
         socket = null
         releaseMulticastLock()
